@@ -1,0 +1,29 @@
+name: GLB para STL (reserva)
+# Reserva: se a conversao no celular falhar, roda aqui de graca.
+# Actions -> Run workflow -> cola a URL publica do GLB.
+on:
+  workflow_dispatch:
+    inputs:
+      glb_url:
+        description: "URL publica do arquivo .glb"
+        required: true
+      altura_mm:
+        description: "Altura final em mm (max 175)"
+        default: "160"
+jobs:
+  converter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install trimesh
+      - name: Baixar GLB e converter
+        run: |
+          curl -fL "${{ inputs.glb_url }}" -o modelo.glb
+          python3 scripts/glb_para_stl.py modelo.glb Modelo_3D_Bambu_A1_Mini.zip "${{ inputs.altura_mm }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Modelo_3D_Bambu_A1_Mini
+          path: Modelo_3D_Bambu_A1_Mini.zip
