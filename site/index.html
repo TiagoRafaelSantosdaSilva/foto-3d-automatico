@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foto → 3D → STL (Bambu A1 Mini)</title>
+<style>
+  body{margin:0;font-family:system-ui,sans-serif;background:#111;color:#fff}
+  header{padding:14px;text-align:center;background:rgba(255,255,255,.06)}
+  h1{font-size:20px;margin:0}
+  #painel{padding:14px;display:grid;gap:10px;max-width:560px;margin:auto}
+  button,label.botao{background:#1f9d55;color:#fff;border:0;border-radius:12px;padding:14px;font-size:17px;text-align:center;cursor:pointer}
+  button:disabled{background:#444}
+  button.secundario{background:#2456a6}
+  input[type=file]{display:none}
+  input[type=number],input[type=password]{padding:10px;border-radius:10px;border:1px solid #555;background:#222;color:#fff;font-size:16px;width:110px}
+  #status{white-space:pre-wrap;background:rgba(255,255,255,.07);border-radius:12px;padding:12px;min-height:44px}
+  #app{height:52vh}
+  .linha{display:flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<header><h1>📸 Foto → 3D → STL pra Bambu A1 Mini</h1></header>
+<div id="painel">
+  <label class="botao" for="foto">1) Escolher a foto</label>
+  <input id="foto" type="file" accept="image/jpeg,image/png,image/webp">
+  <div class="linha">
+    <label>Altura (mm) <input id="altura" type="number" value="160" min="20" max="175"></label>
+    <label>PIN <input id="pin" type="password" autocomplete="off" placeholder="se tiver"></label>
+  </div>
+  <button id="gerar" disabled>2) Gerar modelo 3D (grátis)</button>
+  <div id="status">Escolha uma foto de um objeto só, fundo limpo. Geração grátis no three.ws Forge; conversão pra STL aqui no seu aparelho, sem gastar token de ninguém.</div>
+  <button id="zip" class="secundario" disabled>3) Baixar ZIP com STL</button>
+  <button id="glb" class="secundario" disabled>Baixar GLB (ver no computador)</button>
+</div>
+<div id="app"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { STLExporter } from 'three/addons/exporters/STLExporter.js';
+
+const WORKER = location.hostname.endsWith('workers.dev') ? '' : 'https://foto-3d-tiago.tiagorafael831.workers.dev';
+const $ = id => document.getElementById(id);
+const status = t => { $('status').textContent = t; };
+const dormir = ms => new Promise(r => setTimeout(r, ms));
+let arquivo = null, glbUrl = null, cenaModelo = null;
+
+$('foto').addEventListener('change', e => {
+  arquivo = e.target.files[0] || null;
+  $('gerar').disabled = !arquivo;
+  if (arquivo) status(`Foto pronta: ${arquivo.name} (${(arquivo.size/1048576).toFixed(1)} MB). Toque em Gerar.`);
+});
+
+async function chamar(caminho, opcoes = {}) {
+  const pin = $('pin').value.trim();
+  const r = await fetch(WORKER + caminho, {
+    ...opcoes,
+    headers: { 'content-type': 'application/json', ...(pin ? { 'x-pin': pin } : {}), ...(opcoes.headers || {}) },
+  });
+  const dados = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (dados.error === 'chave_pendente') throw new Error('Estrutura pronta, falta só a chave gratuita do three.ws no Worker. Chama o Bruce.');
+    if (r.status === 429) { const e = new Error('Fila grátis cheia, tentando de novo…'); e.retry = (dados.retry_after || 15) * 1000; throw e; }
+    throw new Error(dados.message || dados.error || ('Erro ' + r.status));
+  }
+  return dados;
+}
+
+$('gerar').addEventListener('click', async () => {
+  $('gerar').disabled = true; $('zip').disabled = true; $('glb').disabled = true;
+  try {
+    status('Enviando a foto…');
+    const slot = await chamar('/api/upload-url', { method: 'POST', body: JSON.stringify({ content_type: arquivo.type, size_bytes: arquivo.size }) });
+    const up = await fetch(slot.upload_url, { method: slot.method || 'PUT', headers: slot.headers || {}, body: arquivo });
+    if (!up.ok) throw new Error('Upload da foto falhou (' + up.status + ').');
+
+    status('Gerando o 3D na fila grátis… pode levar 1–5 min.');
+    let job;
+    for (;;) {
+      try { job = await chamar('/api/gerar', { method: 'POST', body: JSON.stringify({ image_urls: [slot.public_url] }) }); break; }
+      catch (e) { if (!e.retry) throw e; status(e.message); await dormir(e.retry); }
+    }
+    while (job.status !== 'done') {
+      if (job.status === 'failed') throw new Error(job.error || 'A geração falhou, tente outra foto.');
+      status(`Gerando… estado: ${job.status || 'na fila'}${job.backend ? ' (' + job.backend + ')' : ''}`);
+      await dormir(4000);
+      job = await chamar('/api/status?job=' + encodeURIComponent(job.job_id));
+    }
+    glbUrl = job.glb_url;
+    status('Modelo pronto! Carregando pra você girar…');
+    await mostrar(glbUrl);
+    $('zip').disabled = false; $('glb').disabled = false;
+    status('Pronto ✅ Gire o modelo e baixe o ZIP com o STL pra Bambu A1 Mini.');
+  } catch (e) {
+    status('⚠️ ' + e.message);
+  } finally {
+    $('gerar').disabled = !arquivo;
+  }
+});
+
+// ---------- visualizador ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight * 0.52);
+$('app').appendChild(renderer.domElement);
+const cena = new THREE.Scene(); cena.background = new THREE.Color(0x181818);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / (innerHeight * 0.52), 0.01, 100);
+camera.position.set(1.6, 1.2, 2.2);
+const controles = new OrbitControls(camera, renderer.domElement);
+cena.add(new THREE.HemisphereLight(0xffffff, 0x444455, 2.2));
+const luz = new THREE.DirectionalLight(0xffffff, 2); luz.position.set(2, 3, 2); cena.add(luz);
+(function animar(){ requestAnimationFrame(animar); controles.update(); renderer.render(cena, camera); })();
+
+async function mostrar(url) {
+  const gltf = await new GLTFLoader().loadAsync(url);
+  if (cenaModelo) cena.remove(cenaModelo);
+  cenaModelo = gltf.scene;
+  const caixa = new THREE.Box3().setFromObject(cenaModelo);
+  const centro = caixa.getCenter(new THREE.Vector3());
+  const tam = caixa.getSize(new THREE.Vector3());
+  const s = 1.4 / Math.max(tam.x, tam.y, tam.z);
+  cenaModelo.scale.setScalar(s);
+  cenaModelo.position.set(-centro.x * s, -caixa.min.y * s, -centro.z * s);
+  cena.add(cenaModelo);
+  controles.target.set(0, 0.7, 0);
+}
+
+// ---------- GLB -> STL (Bambu A1 Mini, no aparelho) ----------
+function stlBinario(alturaAlvo) {
+  // Recarrega a geometria original sem a escala do visualizador:
+  // cenaModelo tem escala/posicao de exibicao; desfazemos usando matrixWorld
+  // dividido pela escala uniforme aplicada em mostrar().
+  cenaModelo.updateMatrixWorld(true);
+  const grupo = new THREE.Group();
+  cenaModelo.traverse(o => {
+    if (o.isMesh) {
+      const g = o.geometry.clone().applyMatrix4(o.matrixWorld);
+      grupo.add(new THREE.Mesh(g));
+    }
+  });
+  // Y-up (GLB) -> Z-up (impressora): (x,y,z) -> (x,-z,y)
+  const rot = new THREE.Matrix4().makeRotationX(Math.PI / 2);
+  grupo.children.forEach(m => m.geometry.applyMatrix4(rot));
+  let caixa = new THREE.Box3();
+  grupo.children.forEach(m => { m.geometry.computeBoundingBox(); caixa.union(m.geometry.boundingBox); });
+  const tam = caixa.getSize(new THREE.Vector3());
+  // altura pedida, sem passar de 175 mm em nenhum eixo (mesa 180)
+  const escala = Math.min(alturaAlvo / tam.z, 175 / tam.x, 175 / tam.y, 175 / tam.z);
+  const centro = caixa.getCenter(new THREE.Vector3());
+  const m = new THREE.Matrix4()
+    .makeTranslation(-centro.x * escala, -centro.y * escala, -caixa.min.z * escala)
+    .multiply(new THREE.Matrix4().makeScale(escala, escala, escala));
+  grupo.children.forEach(msh => msh.geometry.applyMatrix4(m));
+  const dados = new STLExporter().parse(grupo, { binary: true });
+  const dims = { x: tam.x * escala, y: tam.y * escala, z: tam.z * escala };
+  return { blob: new Blob([dados], { type: 'model/stl' }), dims };
+}
+
+$('zip').addEventListener('click', async () => {
+  try {
+    status('Convertendo pra STL e montando o ZIP…');
+    await dormir(50);
+    const altura = Math.min(175, Math.max(20, Number($('altura').value) || 160));
+    const { blob, dims } = stlBinario(altura);
+    const leia = [
+      'Modelo foto -> 3D -> STL (Bambu Lab A1 Mini)',
+      `Medidas: X ${dims.x.toFixed(1)} x Y ${dims.y.toFixed(1)} x Z ${dims.z.toFixed(1)} mm (base em Z=0, ja em pe)`,
+      'Bambu Studio: camada 0,20 mm, 3 paredes, infill 10-15% giroide, suportes tree automaticos, brim 5 mm, PLA bico 0,4.',
+      'Modelo gerado de foto por IA: detalhes finos podem pedir suporte/limpeza.',
+    ].join('\n');
+    const zip = new JSZip();
+    zip.file('01_Modelo_Completo_A1_Mini.stl', blob);
+    zip.file('LEIA-ME.txt', leia);
+    const pacote = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+    baixar(URL.createObjectURL(pacote), 'Modelo_3D_Bambu_A1_Mini.zip');
+    status(`ZIP pronto ✅ ${dims.x.toFixed(1)} × ${dims.y.toFixed(1)} × ${dims.z.toFixed(1)} mm. Extrai no computador e abre o STL no Bambu Studio.`);
+  } catch (e) { status('⚠️ Conversão falhou: ' + e.message); }
+});
+
+$('glb').addEventListener('click', () => { if (glbUrl) baixar(glbUrl, 'modelo.glb'); });
+function baixar(url, nome) {
+  const a = document.createElement('a'); a.href = url; a.download = nome; a.click();
+}
+</script>
+</body>
+</html>
