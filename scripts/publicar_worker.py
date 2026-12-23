@@ -7,7 +7,8 @@ from pathlib import Path
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import add_surrogate_to_request, read_json_response
 
-CONTA = "e892dba604b3b443af5c5b9b03c14662"
+import os
+CONTA = os.environ["CLOUDFLARE_ACCOUNT_ID"]  # id da sua conta Cloudflare, via variavel de ambiente
 SCRIPT = "foto-3d-tiago"
 API = "https://api.cloudflare.com/client/v4"
 
